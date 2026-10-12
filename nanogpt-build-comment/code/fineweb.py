@@ -20,7 +20,17 @@ FineWeb-Edu 是一个高质量的教育文本数据集，包含约 100 亿个 to
 """
 
 import os
-import multiprocessing as mp
+
+# =============================================================================
+# 说明：不使用国内镜像 → 直接走官方源
+# -----------------------------------------------------------------------------
+# 实测 hf-mirror.com 对 HuggingFaceFW/fineweb-edu 只会 308 重定向回 huggingface.co，
+# 且不返回 etag 等元数据，会触发 FileMetadataError；而本机可直连 huggingface.co。
+# 因此这里不做镜像设置，直接走官方源即可。
+# 如需开启 Xet 高性能传输以加速下载，可取消下面一行的注释：
+# os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+# =============================================================================
+
 import numpy as np
 import tiktoken
 from datasets import load_dataset  # pip install datasets
@@ -41,6 +51,11 @@ remote_name = "sample-10BT"
 # 100M tokens per shard，总共约 100 个分片
 shard_size = int(1e8)
 
+# 【试跑用】只生成多少个分片就停止
+#   None 表示不限制（生成全部分片）
+#   设为 1 表示只生成第一个分片（100M tokens）后就结束，用于先下一点数据看看效果
+MAX_SHARDS = 2
+
 # 创建本地缓存目录
 DATA_CACHE_DIR = os.path.join(os.path.dirname(__file__), local_dir)
 os.makedirs(DATA_CACHE_DIR, exist_ok=True)
@@ -51,7 +66,10 @@ os.makedirs(DATA_CACHE_DIR, exist_ok=True)
 
 # 加载 FineWeb-Edu 数据集
 # 这会从 Hugging Face 下载数据集到本地缓存
-fw = load_dataset("HuggingFaceFW/fineweb-edu", name=remote_name, split="train")
+# 【试跑用】streaming=True 表示"边下载边处理"，不会先把全部 ~28.5GB 缓存到本地；
+#   这样才能配合 MAX_SHARDS 只下载少量数据就停止。
+#   注意：设为 False（原版行为）会先把全部 parquet 下载完才开始处理。
+fw = load_dataset("HuggingFaceFW/fineweb-edu", name=remote_name, split="train", streaming=True)
 
 # =============================================================================
 # 初始化 tokenizer
@@ -114,73 +132,74 @@ def write_datafile(filename, tokens_np):
 # 主处理循环
 # =============================================================================
 
-# 获取 CPU 核心数（用于并行处理）
-nprocs = max(1, os.cpu_count() // 2)
+# 顺序处理文档（不使用多进程：更简单，且避免 Windows 下 spawn 的相关问题）
+shard_index = 0  # 当前分片索引
 
-# 使用多进程池并行处理文档
-with mp.Pool(nprocs) as pool:
-    shard_index = 0  # 当前分片索引
+# 预分配缓冲区来存储当前分片的数据
+# 使用空数组然后逐步填充会更高效
+all_tokens_np = np.empty((shard_size,), dtype=np.uint16)
+token_count = 0        # 当前分片中的 token 数量
+progress_bar = None    # 进度条
 
-    # 预分配缓冲区来存储当前分片的数据
-    # 使用空数组然后逐步填充会更高效
-    all_tokens_np = np.empty((shard_size,), dtype=np.uint16)
-    token_count = 0        # 当前分片中的 token 数量
-    progress_bar = None    # 进度条
+# 逐个文档分词（原版用 pool.imap 多进程，这里改为顺序处理）
+for tokens in map(tokenize, fw):
 
-    # 使用 imap 并行处理文档（chunksize=16 表示每次传递给进程 16 个文档）
-    for tokens in pool.imap(tokenize, fw, chunksize=16):
+    # 检查当前分片是否有足够的空间存储新 tokens
+    if token_count + len(tokens) < shard_size:
+        # 空间足够：直接追加到当前分片
+        all_tokens_np[token_count:token_count + len(tokens)] = tokens
+        token_count += len(tokens)
 
-        # 检查当前分片是否有足够的空间存储新 tokens
-        if token_count + len(tokens) < shard_size:
-            # 空间足够：直接追加到当前分片
-            all_tokens_np[token_count:token_count + len(tokens)] = tokens
-            token_count += len(tokens)
-
-            # 更新进度条
-            if progress_bar is None:
-                progress_bar = tqdm(
-                    total=shard_size,
-                    unit="tokens",
-                    desc=f"Shard {shard_index}"
-                )
-            progress_bar.update(len(tokens))
-
-        else:
-            # 空间不足：写入当前分片，开始新分片
-
-            # 计算剩余空间
-            remainder = shard_size - token_count
-
-            # 更新进度条至满
-            progress_bar.update(remainder)
-
-            # 将尽可能多的 tokens 填充到当前分片
-            all_tokens_np[token_count:token_count + remainder] = tokens[:remainder]
-
-            # 写入当前分片到磁盘
-            split = "val" if shard_index == 0 else "train"
-            filename = os.path.join(
-                DATA_CACHE_DIR,
-                f"edufineweb_{split}_{shard_index:06d}"
+        # 更新进度条
+        if progress_bar is None:
+            progress_bar = tqdm(
+                total=shard_size,
+                unit="tokens",
+                desc=f"Shard {shard_index}"
             )
-            write_datafile(filename, all_tokens_np)
+        progress_bar.update(len(tokens))
 
-            # 移动到下一个分片
-            shard_index += 1
-            progress_bar = None
+    else:
+        # 空间不足：写入当前分片，开始新分片
 
-            # 将剩余的 tokens 填充到新分片
-            all_tokens_np[0:len(tokens) - remainder] = tokens[remainder:]
-            token_count = len(tokens) - remainder
+        # 计算剩余空间
+        remainder = shard_size - token_count
 
-    # 处理最后一个分片（如果还有剩余 tokens）
-    if token_count != 0:
+        # 更新进度条至满
+        progress_bar.update(remainder)
+
+        # 将尽可能多的 tokens 填充到当前分片
+        all_tokens_np[token_count:token_count + remainder] = tokens[:remainder]
+
+        # 写入当前分片到磁盘
         split = "val" if shard_index == 0 else "train"
         filename = os.path.join(
             DATA_CACHE_DIR,
             f"edufineweb_{split}_{shard_index:06d}"
         )
-        write_datafile(filename, all_tokens_np[:token_count])
+        write_datafile(filename, all_tokens_np)
+
+        # 移动到下一个分片
+        shard_index += 1
+        progress_bar = None
+
+        # 【试跑用】已生成 MAX_SHARDS 个分片则停止
+        if MAX_SHARDS is not None and shard_index >= MAX_SHARDS:
+            break
+
+        # 将剩余的 tokens 填充到新分片
+        all_tokens_np[0:len(tokens) - remainder] = tokens[remainder:]
+        token_count = len(tokens) - remainder
+
+# 处理最后一个分片（如果还有剩余 tokens）
+# 【试跑用】已生成 MAX_SHARDS 个分片时跳过，避免多写一个不完整分片
+if token_count != 0 and (MAX_SHARDS is None or shard_index < MAX_SHARDS):
+    split = "val" if shard_index == 0 else "train"
+    filename = os.path.join(
+        DATA_CACHE_DIR,
+        f"edufineweb_{split}_{shard_index:06d}"
+    )
+    write_datafile(filename, all_tokens_np[:token_count])
 
 # =============================================================================
 # 输出说明
