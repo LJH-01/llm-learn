@@ -35,75 +35,35 @@ GPT-2 性能参考：
     from hellaswag import iterate_examples, render_example
 """
 
-import os
-import json
-import requests
+import sys
 import tiktoken
-from tqdm import tqdm
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
+from datasets import load_dataset
 from transformers import GPT2LMHeadModel
+
+# 保证中文在 Windows 控制台正常输出（默认编码可能是 GBK，会乱码）
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
 
 # =============================================================================
 # 常量
 # =============================================================================
 
-# 数据缓存目录
-DATA_CACHE_DIR = os.path.join(os.path.dirname(__file__), "hellaswag")
+# HellaSwag 数据集（Hugging Face 上的同名数据集）
+# 说明：原版从 GitHub raw 下载 jsonl（https://raw.githubusercontent.com/rowanz/hellaswag），
+#       但该地址在部分网络下返回 404/451 无法访问；这里改为从 Hugging Face 流式加载，
+#       字段完全一致（ind / activity_label / ctx / endings / label / ...）。
+HF_DATASET = "Rowan/hellaswag"
 
-# HellaSwag 数据集 URL
-hellaswags = {
-    "train": "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_train.jsonl",
-    "val": "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_val.jsonl",
-    "test": "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_test.jsonl",
-}
+# 原始 split 名 → Hugging Face 的 split 名
+SPLIT_MAP = {"train": "train", "val": "validation", "test": "test"}
 
 # 初始化 GPT-2 tokenizer（用于编码文本）
 enc = tiktoken.get_encoding("gpt2")
-
-# =============================================================================
-# 数据下载
-# =============================================================================
-
-def download_file(url: str, fname: str, chunk_size=1024):
-    """
-    从 URL 下载文件并保存到本地
-
-    参数:
-        url: 下载链接
-        fname: 保存路径
-        chunk_size: 每次读取的块大小（字节）
-    """
-    resp = requests.get(url, stream=True)
-    total = int(resp.headers.get("content-length", 0))
-
-    with open(fname, "wb") as file, tqdm(
-        desc=fname,
-        total=total,
-        unit="iB",
-        unit_scale=True,
-        unit_divisor=1024,
-    ) as bar:
-        for data in resp.iter_content(chunk_size=chunk_size):
-            size = file.write(data)
-            bar.update(size)
-
-
-def download(split):
-    """
-    下载指定分割的 HellaSwag 数据集
-
-    参数:
-        split: 'train', 'val', 或 'test'
-    """
-    os.makedirs(DATA_CACHE_DIR, exist_ok=True)
-    data_url = hellaswags[split]
-    data_filename = os.path.join(DATA_CACHE_DIR, f"hellaswag_{split}.jsonl")
-
-    if not os.path.exists(data_filename):
-        print(f"Downloading {data_url} to {data_filename}...")
-        download_file(data_url, data_filename)
 
 
 # =============================================================================
@@ -128,8 +88,8 @@ def render_example(example):
     重要：mask 的作用是只计算候选结尾部分的损失，
     不考虑上下文部分，因为不同候选结尾的上下文是相同的。
     """
-    ctx = example["ctx"]          # 上下文
-    label = example["label"]       # 正确答案索引
+    ctx = example["ctx"]           # 上下文
+    label = int(example["label"])  # 正确答案索引（HF 版可能存成字符串，统一转 int）
     endings = example["endings"]   # 4 个候选结尾
 
     # 用于重现此评估的数据
@@ -175,7 +135,7 @@ def render_example(example):
 
 def iterate_examples(split):
     """
-    迭代指定分割的所有 HellaSwag 样本
+    迭代指定分割的所有 HellaSwag 样本（从 Hugging Face 流式加载）
 
     参数:
         split: 'train', 'val', 或 'test'
@@ -183,14 +143,10 @@ def iterate_examples(split):
     生成器：
         yield example: 每个样本（字典格式）
     """
-    # 确保数据已下载
-    download(split)
-
-    # 逐行读取 JSONL 文件
-    with open(os.path.join(DATA_CACHE_DIR, f"hellaswag_{split}.jsonl"), "r") as f:
-        for line in f:
-            example = json.loads(line)
-            yield example
+    hf_split = SPLIT_MAP[split]
+    ds = load_dataset(HF_DATASET, split=hf_split, streaming=True)
+    for example in ds:
+        yield example
 
 
 # =============================================================================
@@ -198,14 +154,20 @@ def iterate_examples(split):
 # =============================================================================
 
 @torch.no_grad()
-def evaluate(model_type, device):
+def evaluate(model_type, device, limit=None):
     """
     评估预训练模型在 HellaSwag 上的性能
 
     参数:
         model_type: Hugging Face 模型名称（如 'gpt2', 'gpt2-medium' 等）
         device: 设备（如 'cuda', 'cpu'）
+        limit: 只评估前 N 条样本（None 表示全部 10042 条），用于快速试跑
     """
+    # 没有 CUDA 时自动退回到 CPU，避免直接报错
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        print(f"[提示] 未检测到 CUDA，自动改用 CPU（原设定: {device}）")
+        device = "cpu"
+
     # 设置矩阵乘法精度（使用 tf32 可加速）
     torch.set_float32_matmul_precision('high')
 
@@ -221,6 +183,10 @@ def evaluate(model_type, device):
     num_total = 0          # 总数
 
     for example in iterate_examples("val"):
+        # 到达限制条数就停止（快速试跑用）
+        if limit is not None and num_total >= limit:
+            break
+
         # 渲染样本为 tensors
         data, tokens, mask, label = render_example(example)
         tokens = tokens.to(device)
@@ -273,15 +239,38 @@ def evaluate(model_type, device):
                 print(f"{i} (loss: {avg_loss[i].item():.4f}) {end}")
             print(f"predicted: {pred_norm}, actual: {label}")
 
+    # 最终汇总
+    print("\n" + "=" * 60)
+    print(f"评估完成：共 {num_total} 条样本")
+    print(f"  acc      = {num_correct}/{num_total} = {num_correct / num_total:.4f}")
+    print(f"  acc_norm = {num_correct_norm}/{num_total} = {num_correct_norm / num_total:.4f}")
+
 
 # =============================================================================
 # 命令行接口
 # =============================================================================
 
+def print_examples(n):
+    """打印前 n 条真实样本（用于查看数据格式）"""
+    for i, example in enumerate(iterate_examples("val")):
+        if i >= n:
+            break
+        print(f"\n===== 样本 {i} =====")
+        print(f"  ind            : {example.get('ind')}")
+        print(f"  activity_label : {example.get('activity_label')}")
+        print(f"  ctx            : {example.get('ctx')}")
+        label = int(example.get("label"))   # 统一转 int，避免与循环变量 j 类型不一致
+        print("  endings        :")
+        for j, end in enumerate(example.get("endings", [])):
+            mark = "   <== 正确答案" if j == label else ""
+            print(f"    [{j}] {end}{mark}")
+        print(f"  label          : {label}")
+
+
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="HellaSwag 评估脚本")
+    parser = argparse.ArgumentParser(description="HellaSwag 数据查看 / 评估脚本")
     parser.add_argument(
         "-m", "--model_type",
         type=str,
@@ -291,12 +280,37 @@ if __name__ == "__main__":
     parser.add_argument(
         "-d", "--device",
         type=str,
-        default="cuda",
+        default="cpu",
         help="设备（如 cuda, cpu）"
+    )
+    parser.add_argument(
+        "--show",
+        type=int,
+        default=6,
+        help="只打印前 N 条真实样本，例如 --show 6",
+    )
+    parser.add_argument(
+        "--eval",
+        action="store_true",
+        help="运行 HellaSwag 评估",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="只评估前 N 条样本（快速试跑），例如 --limit 50",
     )
     args = parser.parse_args()
 
-    evaluate(args.model_type, args.device)
+    # 行为说明：
+    #   1) 带 --show N                     → 打印 N 条真实样本后退出
+    #   2) 带 --eval / -m / -d / --limit   → 运行评估
+    #   3) 完全不带任何参数                 → 默认打印 6 条样本
+    if args.show is not None:
+        print_examples(args.show)
+    if args.eval or args.limit is not None:
+        evaluate(args.model_type, args.device, limit=args.limit)
+
 
 
 # =============================================================================
