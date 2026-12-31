@@ -200,6 +200,8 @@ def test_mlp():
     可选测试：验证 MLP 训练
 
     简单的 MLP 训练循环，验证整个流程的正确性。
+
+    但实际上它只做了前向 + 反向，没有优化器更新
     """
     from micrograd.nn import MLP
 
@@ -223,6 +225,16 @@ def test_mlp():
     print(f"✓ test_mlp passed: {grad_count}/{len(model.parameters())} parameters have gradients")
 
 
+# =========训练的时候=============
+# model.zero_grad()                 # p.grad = 0，清空累加
+# loss = (model(x) - y_true) ** 2
+# 只做了前向 + 反向
+# loss.backward()
+# 优化器更新
+# for p in model.parameters():      # 对应 optimizer.step()
+#     p.data -= 0.01 * p.grad
+
+
 # ================ 主函数 ================
 
 if __name__ == "__main__":
@@ -236,8 +248,8 @@ if __name__ == "__main__":
     """
     print("Running micrograd tests...\n")
 
-    test_sanity_check()
-    print()
+    # test_sanity_check()
+    # print()
 
     test_more_ops()
     print()
